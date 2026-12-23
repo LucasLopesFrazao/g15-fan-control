@@ -56,7 +56,6 @@ PT_BR = {
     "The {} service is not running ({}). Run install.sh or start the service.":
         "O serviço {} não está rodando ({}). Rode o install.sh ou inicie o serviço.",
     "Start": "Iniciar",
-    "{} RPM ({}% of max {})": "{} RPM ({}% do máx. {})",
     "boost {}%": "boost {}%",
     "now {}°C · curve {}%": "agora {}°C · curva {}%",
     "Missing package python3-gi-cairo: sudo apt install python3-gi-cairo":

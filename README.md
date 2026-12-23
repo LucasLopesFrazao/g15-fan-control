@@ -11,8 +11,6 @@ the "Fan Boost" sliders in Alienware Command Center.
 
 ![screenshot](docs/screenshot.png)
 
-<sub>Screenshot taken with simulated sensor values.</sub>
-
 On many of these laptops, Linux leaves the fans on the firmware's quiet curve
 unless you switch to *Performance* mode. This project adds a small root
 service that drives the fans from a temperature curve, and a GTK 4 app to

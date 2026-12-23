@@ -533,11 +533,9 @@ class Window(Adw.ApplicationWindow):
             info = c.read_fan(self.hwmon, fan)
             t = c.sensor_temp(temps, self.pages[fan].dump()["sensor"])
             applied = c.boost_to_pct(info["boost"]) if info["boost"] is not None else None
-            if info["rpm"] is not None and info["max"]:
-                rpm = _("{} RPM ({}% of max {})").format(
-                    info["rpm"], info["rpm"] * 100 // info["max"], info["max"])
-            else:
-                rpm = f"{info['rpm'] if info['rpm'] is not None else '?'} RPM"
+            # fanN_max from the firmware is not reliable (fans can exceed it),
+            # so show plain RPM.
+            rpm = f"{info['rpm'] if info['rpm'] is not None else '?'} RPM"
             parts = [rpm]
             if t is not None:
                 parts.append(f"{t:.0f} °C")

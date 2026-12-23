@@ -12,8 +12,6 @@ Center.
 
 ![screenshot](docs/screenshot.pt-BR.png)
 
-<sub>Captura de tela com valores de sensores simulados.</sub>
-
 Em muitos desses notebooks, o Linux deixa as ventoinhas na curva silenciosa
 do firmware, a não ser que você troque para o modo *Desempenho*. Este projeto
 adiciona um serviço (root) que comanda as ventoinhas por uma curva de
