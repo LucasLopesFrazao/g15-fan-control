@@ -1,0 +1,40 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Laptop model
+      placeholder: "cat /sys/class/dmi/id/product_name  →  Dell G15 5515"
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Distro and kernel
+      placeholder: "Ubuntu 24.04, uname -r → 7.0.0-44-generic"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: sysfs
+    attributes:
+      label: Driver info
+      description: Output of the commands below.
+      render: text
+      value: |
+        $ for h in /sys/class/hwmon/hwmon*; do echo "$h: $(cat $h/name)"; done
+        $ grep -H . /sys/class/hwmon/hwmon*/{fan*_boost,fan*_input,fan*_label,temp*_label} 2>/dev/null
+        $ grep -H . /sys/class/platform-profile/*/{name,choices,profile}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Service log
+      description: "journalctl -u g15-fan -b --no-pager | tail -50"
+      render: text

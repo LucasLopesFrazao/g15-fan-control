@@ -1,0 +1,37 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile
+        run: python -m py_compile g15fan/*.py
+      - name: Unit tests (fake sysfs, no hardware needed)
+        run: python -m unittest discover -s tests -v
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: shellcheck
+        run: |
+          command -v shellcheck || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck install.sh uninstall.sh
+      - name: Validate desktop entry
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq desktop-file-utils
+          desktop-file-validate data/g15-fan.desktop
+      - name: Validate systemd unit
+        run: systemd-analyze verify data/g15-fan.service 2>&1 | tee /tmp/verify.log; ! grep -v -e "No such file" -e "is marked executable" -e "^$" /tmp/verify.log | grep -i -e error -e invalid

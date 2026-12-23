@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=G15 Fan Control
+Name[pt_BR]=Ventoinhas G15
+Comment=Edit the fan curve of Dell G15 / Alienware laptops
+Comment[pt_BR]=Editar a curva das ventoinhas do Dell G15 / Alienware
+Exec=g15-fan-gui
+Icon=weather-windy-symbolic
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=fan;cooler;temperature;alienware;dell;ventoinha;temperatura;
+StartupWMClass=io.github.lucaslopesfrazao.G15FanControl
