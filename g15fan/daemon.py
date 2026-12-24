@@ -1,5 +1,6 @@
 """Root daemon: applies the configured fan curves through fanN_boost."""
 
+import json
 import os
 import signal
 import sys
@@ -27,6 +28,52 @@ def write_str(path, value):
         f.write(str(value))
 
 
+NVIDIA_INTERVAL_S = 10.0  # min seconds between nvidia-smi calls
+NVIDIA_FIND_EVERY_S = 60.0
+
+
+class NvidiaTemp:
+    """GPU temperature from the NVIDIA driver, for firmwares whose GPU sensor
+    is wrong (e.g. stuck at 3 °C on the Dell G15 5515).
+
+    nvidia-smi is only called while the GPU is already awake, never more than
+    once every NVIDIA_INTERVAL_S, so it doesn't keep an idle dGPU powered on.
+    """
+
+    def __init__(self):
+        self.dev = None
+        self.next_find = float("-inf")
+        self.last_query = float("-inf")
+        self.value = None
+        self.failing = False
+
+    def get(self, now):
+        if self.dev is None:
+            if now < self.next_find:
+                return None
+            self.next_find = now + NVIDIA_FIND_EVERY_S
+            self.dev = c.find_nvidia_gpu()
+            if self.dev is None:
+                return None
+            log(f"NVIDIA GPU at {os.path.basename(self.dev)}: reading its temperature "
+                "from the driver while it is awake")
+        if not c.gpu_is_awake(self.dev):
+            self.value = None          # asleep: it's cool, and asking would wake it
+            self.last_query = float("-inf")
+            return None
+        if now - self.last_query >= NVIDIA_INTERVAL_S:
+            self.last_query = now
+            self.value = c.read_nvidia_temp(self.dev)
+            if self.value is None and not self.failing:
+                log("could not read the GPU temperature with nvidia-smi; "
+                    "using the firmware sensor")
+                self.failing = True
+            elif self.value is not None and self.failing:
+                log("nvidia-smi works again")
+                self.failing = False
+        return self.value
+
+
 class FanState:
     def __init__(self):
         self.ref_temp = None
@@ -49,6 +96,8 @@ class Daemon:
         self.last_error = {}
         self.tick_error = None
         self.profile_error = None
+        self.status_error = None
+        self.nvidia = NvidiaTemp()
         self.running = True
 
     # -- discovery ---------------------------------------------------------
@@ -270,12 +319,45 @@ class Daemon:
             self.apply_config()
         elif self.cfg["enabled"] and self.cfg["set_custom_profile"]:
             self.ensure_custom_profile()
-        if not self.cfg["enabled"]:
-            return
+        temps, gpu_source = self.read_temps()
+        targets = {}
+        if self.cfg["enabled"]:
+            for fan in self.fan_ids:
+                targets[fan] = self.compute_pct(fan, temps)
+                self.write_boost(fan, c.pct_to_boost(targets[fan]))
+        self.write_status(temps, gpu_source, targets)
+
+    def read_temps(self):
+        """CPU/GPU temperatures plus where the GPU one came from."""
         temps = c.read_temps(self.hwmon)
-        for fan in self.fan_ids:
-            pct = self.compute_pct(fan, temps)
-            self.write_boost(fan, c.pct_to_boost(pct))
+        source = "firmware" if temps["gpu"] is not None else None
+        if self.cfg["gpu_temp_source"] == "auto":
+            nv = self.nvidia.get(time.monotonic())
+            if nv is not None:
+                temps["gpu"], source = nv, "nvidia"
+        return temps, source
+
+    def write_status(self, temps, gpu_source, targets):
+        """Publish what the daemon sees, for the app (/run/g15-fan is root-owned)."""
+        status = {
+            "updated": time.time(),
+            "enabled": self.cfg["enabled"],
+            "temps": temps,
+            "gpu_source": gpu_source,
+            "targets": {k: round(v, 1) for k, v in targets.items()},
+        }
+        path = c.STATUS_PATH
+        tmp = f"{path}.tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(status, f)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, path)
+            self.status_error = None
+        except OSError as e:
+            if str(e) != self.status_error:
+                log(f"could not write {path}: {e}")
+            self.status_error = str(e)
 
     def release(self):
         """Hand control back to the firmware."""

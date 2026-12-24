@@ -57,6 +57,18 @@ class Base(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(self.state)
         os.environ["G15FAN_STATE"] = self.state
+        self.status_path = os.path.join(self.tmp, "status.json")
+        os.environ["G15FAN_STATUS"] = self.status_path
+        # Fake nvidia-smi: prints the number in smi_temp, logs each call to smi_calls.
+        self.smi = os.path.join(self.tmp, "nvidia-smi")
+        with open(self.smi, "w") as f:
+            f.write("#!/bin/sh\n"
+                    f"echo call >> '{self.tmp}/smi_calls'\n"
+                    f"[ -f '{self.tmp}/smi_fail' ] && exit 9\n"
+                    f"cat '{self.tmp}/smi_temp'\n")
+        os.chmod(self.smi, 0o755)
+        put(os.path.join(self.tmp, "smi_temp"), 41)
+        os.environ["G15FAN_NVIDIA_SMI"] = self.smi
         for m in [m for m in sys.modules if m.startswith("g15fan")]:
             del sys.modules[m]
         from g15fan import common, daemon
@@ -165,7 +177,7 @@ class TestCommon(Base):
     def test_save_in_place_and_refuses_symlink(self):
         self.c.save_config(self.c.DEFAULT_CONFIG, self.cfg_path)
         self.assertEqual(self.c.load_config(self.cfg_path), self.c.DEFAULT_CONFIG)
-        self.assertEqual(sorted(os.listdir(self.tmp)), ["config.json", "state", "sys"])
+        self.assertNotIn("config.json.tmp", " ".join(os.listdir(self.tmp)))
         victim = os.path.join(self.tmp, "victim")
         put(victim, "keep")
         link = os.path.join(self.tmp, "link.json")
@@ -357,6 +369,97 @@ class TestRobustness(Base):
         dm = self.d.Daemon(self.cfg_path); dm.discover()
         dm.load_original_profile()                # profile is "balanced": stale file
         self.assertIsNone(dm.original_profile)
+
+
+class TestGpuTemperature(Base):
+    def add_nvidia(self, status="active"):
+        dev = os.path.join(self.sys, "bus/pci/devices/0000:01:00.0")
+        os.makedirs(os.path.join(dev, "power"))
+        put(os.path.join(dev, "vendor"), "0x10de")
+        put(os.path.join(dev, "class"), "0x030000")
+        put(os.path.join(dev, "power/runtime_status"), status)
+        amd = os.path.join(self.sys, "bus/pci/devices/0000:05:00.0")  # iGPU, ignored
+        os.makedirs(amd)
+        put(os.path.join(amd, "vendor"), "0x1002")
+        put(os.path.join(amd, "class"), "0x030000")
+        return dev
+
+    def smi_calls(self):
+        try:
+            with open(os.path.join(self.tmp, "smi_calls")) as f:
+                return len(f.read().split())
+        except FileNotFoundError:
+            return 0
+
+    def test_stuck_firmware_reading_falls_back_to_cpu(self):
+        self.wr("temp2_input", 3000)               # what the G15 5515 reports
+        self.write_cfg({"gpu_temp_source": "firmware",
+                        "fans": {"2": {"sensor": "gpu", "curve": TestDaemon.CURVE}}})
+        dm = self.start(); dm.tick()
+        self.assertIsNone(self.c.read_temps(self.hw)["gpu"])
+        self.assertEqual(self.boost(2), "140")      # follows the CPU (62 °C -> 55%)
+
+    def test_uses_nvidia_when_awake(self):
+        self.add_nvidia("active")
+        self.wr("temp2_input", 3000)
+        self.write_cfg({"fans": {"2": {"sensor": "gpu", "curve": TestDaemon.CURVE}}})
+        put(os.path.join(self.tmp, "smi_temp"), 70)
+        dm = self.start(); dm.tick()
+        self.assertEqual(self.boost(2), "191")      # 70 °C -> 75%
+        with open(self.status_path) as f:
+            st = json.load(f)
+        self.assertEqual(st["gpu_source"], "nvidia")
+        self.assertEqual(st["temps"]["gpu"], 70)
+        self.assertEqual(st["targets"]["2"], 75)
+
+    def test_never_wakes_a_sleeping_gpu(self):
+        dev = self.add_nvidia("suspended")
+        dm = self.start()
+        for _ in range(5):
+            dm.tick()
+        self.assertEqual(self.smi_calls(), 0)
+        with open(self.status_path) as f:
+            self.assertEqual(json.load(f)["gpu_source"], "firmware")
+        put(os.path.join(dev, "power/runtime_status"), "active")
+        dm.tick()
+        self.assertEqual(self.smi_calls(), 1)
+
+    def test_rate_limited(self):
+        self.add_nvidia("active")
+        nv = self.d.NvidiaTemp()
+        for now in (0, 1, 5, 9.9):
+            self.assertEqual(nv.get(now), 41)
+        self.assertEqual(self.smi_calls(), 1)
+        put(os.path.join(self.tmp, "smi_temp"), 50)
+        self.assertEqual(nv.get(10), 50)
+        self.assertEqual(self.smi_calls(), 2)
+
+    def test_firmware_mode_never_calls_nvidia_smi(self):
+        self.add_nvidia("active")
+        self.write_cfg({"gpu_temp_source": "firmware"})
+        dm = self.start()
+        for _ in range(3):
+            dm.tick()
+        self.assertEqual(self.smi_calls(), 0)
+
+    def test_nvidia_smi_failure_falls_back_and_logs_once(self):
+        self.add_nvidia("active")
+        put(os.path.join(self.tmp, "smi_fail"), 1)
+        nv = self.d.NvidiaTemp()
+        for now in (0, 10, 20, 30):
+            self.assertIsNone(nv.get(now))
+        self.assertEqual(sum("nvidia-smi" in m for m in self.logs), 1, self.logs)
+        os.unlink(os.path.join(self.tmp, "smi_fail"))
+        self.assertEqual(nv.get(40), 41)
+
+    def test_implausible_nvidia_value_ignored(self):
+        self.add_nvidia("active")
+        put(os.path.join(self.tmp, "smi_temp"), "[N/A]")
+        self.assertIsNone(self.d.NvidiaTemp().get(0))
+
+    def test_no_nvidia_gpu(self):
+        self.assertIsNone(self.d.NvidiaTemp().get(0))
+        self.assertEqual(self.smi_calls(), 0)
 
 
 class TestProcess(Base):

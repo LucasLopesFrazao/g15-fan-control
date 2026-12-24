@@ -30,6 +30,9 @@ temperatura e um app GTK 4 para editar essa curva.
     perfil térmico ativo.
   - Se nenhum sensor responder, vai para velocidade máxima.
   - Devolve o controle para a BIOS ao parar ou desinstalar.
+- Lê a temperatura da GPU pelo driver NVIDIA quando o sensor do firmware
+  está errado. Só consulta quando a GPU já está acordada, então nunca acorda
+  uma dGPU ociosa.
 - Interface em inglês e português, conforme o idioma do sistema.
 
 ## Como funciona
@@ -146,6 +149,7 @@ editar à mão:
   "set_custom_profile": true,
   "interval": 2.0,
   "hysteresis": 3,
+  "gpu_temp_source": "auto",
   "fans": {
     "1": { "sensor": "cpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] },
     "2": { "sensor": "gpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] }
@@ -159,6 +163,7 @@ editar à mão:
 | `set_custom_profile` | Muda para o perfil `custom` e mantém enquanto o serviço roda. |
 | `interval` | Segundos entre atualizações (0,5 a 10). |
 | `hysteresis` | Quantos °C a temperatura precisa cair antes de reduzir a velocidade (0 a 15). |
+| `gpu_temp_source` | `auto`: lê a temperatura da GPU pelo driver NVIDIA enquanto a GPU está acordada e usa o sensor do firmware no resto do tempo. `firmware`: sempre usa o sensor do firmware. |
 | `fans.N.sensor` | `cpu`, `gpu` ou `max` (a maior das duas). |
 | `fans.N.curve` | Até 10 pontos `[temperatura °C, boost %]`, de 20 a 100 °C. |
 
@@ -180,6 +185,13 @@ sudo systemctl stop g15-fan        # devolver para a BIOS (até o próximo boot)
   caso o driver carregue mais tarde.
 - **As ventoinhas não reagem à curva**: confira se "Usar o perfil térmico
   custom" está ligado e se a linha *Perfil térmico* no app mostra `custom`.
+- **A GPU aparece com 3 °C (também no `sensors`)**: o sensor de GPU do
+  firmware fica travado em alguns modelos, entre eles o G15 5515. O app
+  ignora leituras abaixo de 15 °C e lê o valor real pelo driver NVIDIA
+  (`nvidia-smi`), mostrado como "(NVIDIA)". Se a GPU estiver dormindo ou não
+  houver `nvidia-smi`, a ventoinha da GPU segue a temperatura da CPU,
+  mostrado como "(CPU)". O `sensors` continua mostrando 3 °C porque lê o
+  firmware direto.
 - **O modo de energia do GNOME volta sozinho**: é esperado enquanto a opção
   do perfil custom está ligada. Desligue para usar os modos do GNOME.
 
@@ -212,11 +224,14 @@ Veja também o [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Segurança
 
-- Só o daemon roda como root. Ele lê um único arquivo de config, do seu
-  usuário, dentro de um diretório do root. Recusa symlinks, FIFOs,
+- Só o daemon roda como root. Além do sysfs, o único programa que ele
+  executa é o `nvidia-smi`, no máximo a cada 10 s e só com a GPU acordada.
+- O daemon lê um único arquivo de config, do seu usuário, dentro de um
+  diretório do root. Recusa symlinks, FIFOs,
   dispositivos e arquivos maiores que 64 KiB, e valida e limita cada valor.
 - O app roda como o seu usuário. Lê os sensores do sysfs, que qualquer
-  usuário pode ler, e escreve o arquivo de config. Ele só pede senha (via
+  usuário pode ler, e o arquivo de status do daemon em `/run/g15-fan`, e
+  escreve o arquivo de config. Ele só pede senha (via
   `pkexec`) em dois casos: para criar o arquivo de config quando ele não
   existe, e para iniciar o serviço pelo aviso no topo.
 - A unit do systemd usa `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` e

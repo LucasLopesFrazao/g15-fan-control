@@ -58,6 +58,12 @@ PT_BR = {
     "Start": "Iniciar",
     "boost {}%": "boost {}%",
     "now {}°C · curve {}%": "agora {}°C · curva {}%",
+    "Read the GPU temperature from the NVIDIA driver":
+        "Ler a temperatura da GPU pelo driver NVIDIA",
+    "The firmware's GPU sensor can be wrong (e.g. stuck at 3 °C). "
+    "Only queried while the GPU is already awake.":
+        "O sensor de GPU do firmware pode estar errado (ex.: travado em 3 °C). "
+        "Só é consultado quando a GPU já está acordada.",
     "Missing package python3-gi-cairo: sudo apt install python3-gi-cairo":
         "Falta o pacote python3-gi-cairo: sudo apt install python3-gi-cairo",
 }

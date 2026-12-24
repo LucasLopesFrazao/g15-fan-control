@@ -4,6 +4,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 
 import gi
 
@@ -431,6 +432,12 @@ class Window(Adw.ApplicationWindow):
             _("How much the temperature must drop before slowing the fans down"))
         self.hyst_row.connect("notify::value", lambda *_a: self.mark_dirty())
         general.add(self.hyst_row)
+        self.nvidia_row = Adw.SwitchRow(
+            title=_("Read the GPU temperature from the NVIDIA driver"),
+            subtitle=_("The firmware's GPU sensor can be wrong (e.g. stuck at 3 °C). "
+                       "Only queried while the GPU is already awake."))
+        self.nvidia_row.connect("notify::active", lambda *_a: self.mark_dirty())
+        general.add(self.nvidia_row)
         body.append(general)
 
         self.load()
@@ -455,6 +462,7 @@ class Window(Adw.ApplicationWindow):
         self.enabled_row.set_active(cfg["enabled"])
         self.custom_row.set_active(cfg["set_custom_profile"])
         self.hyst_row.set_value(cfg["hysteresis"])
+        self.nvidia_row.set_active(cfg["gpu_temp_source"] == "auto")
         self._interval = cfg["interval"]
         self.loading = False
         self.set_dirty(False)
@@ -465,6 +473,7 @@ class Window(Adw.ApplicationWindow):
             "set_custom_profile": self.custom_row.get_active(),
             "interval": self._interval,
             "hysteresis": int(self.hyst_row.get_value()),
+            "gpu_temp_source": "auto" if self.nvidia_row.get_active() else "firmware",
             "fans": {fan: self.pages[fan].dump() for fan in c.FANS},
         }
 
@@ -528,17 +537,18 @@ class Window(Adw.ApplicationWindow):
         if not self.hwmon:
             self._show_banner(_("alienware_wmi driver not found — nothing to control."), None)
             return True
-        temps = c.read_temps(self.hwmon)
+        temps, gpu_source = self._daemon_temps()
         for fan in c.FANS:
             info = c.read_fan(self.hwmon, fan)
-            t = c.sensor_temp(temps, self.pages[fan].dump()["sensor"])
+            sensor = self.pages[fan].dump()["sensor"]
+            t = c.sensor_temp(temps, sensor)
             applied = c.boost_to_pct(info["boost"]) if info["boost"] is not None else None
             # fanN_max from the firmware is not reliable (fans can exceed it),
             # so show plain RPM.
             rpm = f"{info['rpm'] if info['rpm'] is not None else '?'} RPM"
             parts = [rpm]
             if t is not None:
-                parts.append(f"{t:.0f} °C")
+                parts.append(f"{t:.0f} °C" + self._temp_origin(sensor, temps, gpu_source))
             if applied is not None:
                 parts.append(_("boost {}%").format(f"{applied:.0f}"))
             row = self.status_rows[fan]
@@ -555,6 +565,30 @@ class Window(Adw.ApplicationWindow):
         self.profile_row.set_subtitle(profile or _("unavailable"))
         self._update_banner()
         return True
+
+    def _daemon_temps(self):
+        """Temperatures as the daemon sees them (it may use the NVIDIA driver
+        for the GPU), falling back to the firmware sensors."""
+        try:
+            st = c.read_json_file(c.STATUS_PATH, 8192)
+            fresh = time.time() - float(st["updated"]) <= max(6.0, 3 * self._interval)
+            temps = {k: c.plausible(st["temps"].get(k)) for k in ("cpu", "gpu")}
+            if fresh and isinstance(st.get("gpu_source"), (str, type(None))):
+                return temps, st["gpu_source"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        temps = c.read_temps(self.hwmon)
+        return temps, ("firmware" if temps["gpu"] is not None else None)
+
+    @staticmethod
+    def _temp_origin(sensor, temps, gpu_source):
+        uses_gpu = sensor == "gpu" or (sensor == "max" and temps["gpu"] is not None
+                                       and temps["gpu"] >= (temps["cpu"] or 0))
+        if sensor == "gpu" and temps["gpu"] is None:
+            return " (CPU)"            # GPU sensor unusable: the fan follows the CPU
+        if uses_gpu and gpu_source == "nvidia":
+            return " (NVIDIA)"
+        return ""
 
     def refresh_service(self):
         try:

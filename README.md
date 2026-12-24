@@ -29,6 +29,9 @@ edit that curve.
     profile.
   - If no temperature sensor responds, it goes to full speed.
   - It hands control back to the BIOS when stopped or uninstalled.
+- Reads the GPU temperature from the NVIDIA driver when the firmware sensor
+  is wrong. It only asks while the GPU is already awake, so an idle dGPU is
+  never woken up.
 - English and Brazilian Portuguese, picked from your system language.
 
 ## How it works
@@ -128,6 +131,7 @@ hand:
   "set_custom_profile": true,
   "interval": 2.0,
   "hysteresis": 3,
+  "gpu_temp_source": "auto",
   "fans": {
     "1": { "sensor": "cpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] },
     "2": { "sensor": "gpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] }
@@ -141,6 +145,7 @@ hand:
 | `set_custom_profile` | Switch to the `custom` thermal profile and keep it while running. |
 | `interval` | Seconds between updates (0.5 to 10). |
 | `hysteresis` | °C the temperature must fall before the fans slow down (0 to 15). |
+| `gpu_temp_source` | `auto`: read the GPU temperature from the NVIDIA driver while the GPU is awake, and use the firmware sensor otherwise. `firmware`: always use the firmware sensor. |
 | `fans.N.sensor` | `cpu`, `gpu` or `max` (the hotter of the two). |
 | `fans.N.curve` | Up to 10 `[temperature °C, boost %]` points, 20 to 100 °C. |
 
@@ -162,6 +167,12 @@ sudo systemctl stop g15-fan        # give control back to the BIOS (until next b
   case the driver loads late.
 - **Fans don't react to the curve**: make sure "Use the custom thermal
   profile" is on and the *Thermal profile* row in the app says `custom`.
+- **The GPU shows 3 °C (also in `sensors`)**: the firmware's GPU sensor is
+  stuck on some models, including the G15 5515. The app ignores readings
+  under 15 °C and reads the real value from the NVIDIA driver (`nvidia-smi`),
+  shown as "(NVIDIA)". If the GPU is asleep or `nvidia-smi` is missing, the
+  GPU fan follows the CPU temperature, shown as "(CPU)". `sensors` keeps
+  showing 3 °C because it reads the firmware directly.
 - **My GNOME power mode keeps changing back**: this is expected while the
   custom profile option is on. Turn it off to use GNOME's modes.
 
@@ -200,11 +211,14 @@ To add a translation, add a table to
 
 ## Security notes
 
-- Only the daemon runs as root. It reads a single config file, owned by your
-  user, in a root-owned directory. It refuses symlinks, FIFOs, devices and
+- Only the daemon runs as root. Besides sysfs, the only program it runs is
+  `nvidia-smi`, at most every 10 s and only while the GPU is awake.
+- The daemon reads a single config file, owned by your user, in a
+  root-owned directory. It refuses symlinks, FIFOs, devices and
   files over 64 KiB, and validates and clamps every value.
 - The app runs as your user. It reads the world-readable sensors from sysfs
-  and writes the config file. It only asks for your password through
+  and the daemon's status file in `/run/g15-fan`, and writes the config
+  file. It only asks for your password through
   `pkexec` in two cases: to create the config file when it's missing, and to
   start the service from the banner.
 - The systemd unit uses `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`

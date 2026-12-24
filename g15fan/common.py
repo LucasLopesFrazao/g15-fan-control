@@ -13,15 +13,24 @@ manage here is a *minimum* fan speed on top of the firmware behaviour.
 import json
 import os
 import stat
+import subprocess
 
 # Allows tests to point everything at a fake sysfs tree.
 SYSFS = os.environ.get("G15FAN_SYSFS", "/sys")
 CONFIG_PATH = os.environ.get("G15FAN_CONFIG", "/etc/g15-fan/config.json")
+# Written by the daemon every tick so the app shows what the daemon really uses.
+STATUS_PATH = os.environ.get("G15FAN_STATUS", "/run/g15-fan/status.json")
+NVIDIA_SMI = os.environ.get("G15FAN_NVIDIA_SMI", "nvidia-smi")
 
 HWMON_NAME = "alienware_wmi"
 PROFILE_NAME = "alienware-wmi"
 
 SENSORS = ("cpu", "gpu", "max")
+GPU_SOURCES = ("auto", "firmware")  # auto = NVIDIA driver when awake, else firmware
+
+# Readings outside this range are sensor glitches. Some firmwares report the
+# GPU at a constant 3 °C, for example.
+PLAUSIBLE_MIN_C, PLAUSIBLE_MAX_C = 15, 125
 FANS = ("1", "2")  # fan1 = CPU fan, fan2 = GPU fan on the G15
 
 MIN_TEMP, MAX_TEMP = 20, 100
@@ -38,6 +47,7 @@ DEFAULT_CONFIG = {
     "set_custom_profile": True,
     "interval": 2.0,
     "hysteresis": 3,
+    "gpu_temp_source": "auto",
     "fans": {
         "1": {"sensor": "cpu", "curve": PRESETS["balanced"]},
         "2": {"sensor": "gpu", "curve": PRESETS["balanced"]},
@@ -109,14 +119,67 @@ def read_temps(hwmon):
         value = None
         if idx is not None:
             try:
-                raw = read_int(os.path.join(hwmon, f"temp{idx}_input"))
-                # 0 or absurd values mean the sensor is asleep/broken.
-                if 1000 <= raw <= 125000:
-                    value = raw / 1000.0
+                value = plausible(read_int(os.path.join(hwmon, f"temp{idx}_input")) / 1000.0)
             except (OSError, ValueError):
                 pass
         temps[key] = value
     return temps
+
+
+def plausible(celsius):
+    """Return the temperature, or None if it can't be a real reading."""
+    if celsius is None or not PLAUSIBLE_MIN_C <= celsius <= PLAUSIBLE_MAX_C:
+        return None
+    return float(celsius)
+
+
+# --------------------------------------------------------------------------
+# NVIDIA dGPU temperature
+# --------------------------------------------------------------------------
+
+def find_nvidia_gpu():
+    """Return the sysfs path of the first NVIDIA display controller, or None."""
+    base = os.path.join(SYSFS, "bus", "pci", "devices")
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        return None
+    for entry in entries:
+        path = os.path.join(base, entry)
+        try:
+            if (read_str(os.path.join(path, "vendor")) == "0x10de"
+                    and read_str(os.path.join(path, "class")).startswith("0x03")):
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def gpu_is_awake(dev):
+    """True if the GPU is powered on. Reading runtime_status never wakes it."""
+    try:
+        return read_str(os.path.join(dev, "power", "runtime_status")) in ("active", "unsupported")
+    except OSError:
+        return False
+
+
+def read_nvidia_temp(dev, timeout=3.0):
+    """Ask the NVIDIA driver for the GPU temperature. Only call it while the GPU
+    is awake: querying a suspended GPU wakes it up and costs battery."""
+    try:
+        r = subprocess.run(
+            [NVIDIA_SMI, "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits",
+             "-i", os.path.basename(dev)],
+            capture_output=True, text=True, timeout=timeout,
+            env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        return plausible(float(r.stdout.strip().splitlines()[0]))
+    except (ValueError, IndexError):
+        return None
 
 
 def sensor_temp(temps, sensor):
@@ -200,6 +263,8 @@ def sanitize_config(raw):
     hysteresis = _number(raw.get("hysteresis"), 0, 15)
     if hysteresis is not None:
         cfg["hysteresis"] = hysteresis
+    if raw.get("gpu_temp_source") in GPU_SOURCES:
+        cfg["gpu_temp_source"] = raw["gpu_temp_source"]
     fans = raw.get("fans")
     if isinstance(fans, dict):
         for fan in FANS:
@@ -218,27 +283,32 @@ def sanitize_config(raw):
 MAX_CONFIG_BYTES = 64 * 1024
 
 
-def load_config(path=None):
-    """Load and sanitize the config.
+def read_json_file(path, max_bytes=None):
+    """Read a JSON file safely, even when an untrusted user owns it.
 
-    The daemon runs as root and the file is owned by the user, so this
-    refuses symlinks, FIFOs and devices (which could block or exhaust
-    memory) and caps the size. Raises OSError/ValueError on any problem.
+    Refuses symlinks, FIFOs and devices (which could block or exhaust memory)
+    and caps the size. Raises OSError/ValueError on any problem.
     """
-    fd = os.open(path or CONFIG_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    max_bytes = max_bytes or MAX_CONFIG_BYTES
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("config is not a regular file")
-        data = os.read(fd, MAX_CONFIG_BYTES + 1)
+            raise ValueError(f"{path} is not a regular file")
+        data = os.read(fd, max_bytes + 1)
     finally:
         os.close(fd)
-    if len(data) > MAX_CONFIG_BYTES:
-        raise ValueError("config too large")
+    if len(data) > max_bytes:
+        raise ValueError(f"{path} is too large")
     try:
-        raw = json.loads(data.decode("utf-8"))
+        return json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, RecursionError) as e:
-        raise ValueError(f"invalid config: {e.__class__.__name__}") from None
-    return sanitize_config(raw)
+        raise ValueError(f"invalid JSON in {path}: {e.__class__.__name__}") from None
+
+
+def load_config(path=None):
+    """Load and sanitize the config (the daemon runs as root and the file is
+    owned by the user, see read_json_file)."""
+    return sanitize_config(read_json_file(path or CONFIG_PATH))
 
 
 def save_config(cfg, path=None):

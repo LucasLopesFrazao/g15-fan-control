@@ -9,6 +9,9 @@ WorkingDirectory=/opt/g15-fan
 Environment=PYTHONPATH=/opt/g15-fan
 # Remembers the profile we replaced, so it can be restored even after a crash.
 StateDirectory=g15-fan
+# Live status for the app (/run/g15-fan/status.json).
+RuntimeDirectory=g15-fan
+RuntimeDirectoryMode=0755
 Restart=on-failure
 RestartSec=5
 # Hardening: it only needs to write to /sys and read its config in /etc.
