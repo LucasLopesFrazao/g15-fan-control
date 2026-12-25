@@ -438,6 +438,14 @@ class Window(Adw.ApplicationWindow):
                        "Only queried while the GPU is already awake."))
         self.nvidia_row.connect("notify::active", lambda *_a: self.mark_dirty())
         general.add(self.nvidia_row)
+        reset_row = Adw.ActionRow(
+            title=_("Reset the firmware fan control"),
+            subtitle=_("Use it if the fans get stuck at one speed. The fans briefly "
+                       "switch to another thermal profile and back."))
+        reset_btn = Gtk.Button(label=_("Reset"), valign=Gtk.Align.CENTER)
+        reset_btn.connect("clicked", self.request_reset)
+        reset_row.add_suffix(reset_btn)
+        general.add(reset_row)
         body.append(general)
 
         self.load()
@@ -464,6 +472,7 @@ class Window(Adw.ApplicationWindow):
         self.hyst_row.set_value(cfg["hysteresis"])
         self.nvidia_row.set_active(cfg["gpu_temp_source"] == "auto")
         self._interval = cfg["interval"]
+        self._reset_request = cfg["reset_request"]
         self.loading = False
         self.set_dirty(False)
 
@@ -474,6 +483,7 @@ class Window(Adw.ApplicationWindow):
             "interval": self._interval,
             "hysteresis": int(self.hyst_row.get_value()),
             "gpu_temp_source": "auto" if self.nvidia_row.get_active() else "firmware",
+            "reset_request": self._reset_request,
             "fans": {fan: self.pages[fan].dump() for fan in c.FANS},
         }
 
@@ -511,6 +521,22 @@ class Window(Adw.ApplicationWindow):
             self.toast(_("No permission to save the configuration"))
             return False
         return True
+
+    def request_reset(self, *_a):
+        """Ask the daemon for a reset without applying unsaved curve edits:
+        only reset_request changes in the saved config."""
+        try:
+            cfg = c.load_config()
+        except Exception:  # noqa: BLE001 - missing/invalid: fall back to defaults
+            cfg = c.sanitize_config(None)
+        cfg["reset_request"] = max(int(time.time()), cfg["reset_request"] + 1)
+        try:
+            c.save_config(cfg)
+        except OSError as e:
+            self.toast(_("Could not save: {}").format(e))
+            return
+        self._reset_request = cfg["reset_request"]
+        self.toast(_("Reset requested; the fans settle in a few seconds"))
 
     def copy_curve(self, src_page):
         for page in self.pages.values():
@@ -574,9 +600,12 @@ class Window(Adw.ApplicationWindow):
             fresh = time.time() - float(st["updated"]) <= max(6.0, 3 * self._interval)
             temps = {k: c.plausible(st["temps"].get(k)) for k in ("cpu", "gpu")}
             if fresh and isinstance(st.get("gpu_source"), (str, type(None))):
+                wd = st.get("watchdog")
+                self.watchdog_paused = isinstance(wd, dict) and wd.get("paused") is True
                 return temps, st["gpu_source"]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
+        self.watchdog_paused = False
         temps = c.read_temps(self.hwmon)
         return temps, ("firmware" if temps["gpu"] is not None else None)
 
@@ -610,6 +639,9 @@ class Window(Adw.ApplicationWindow):
             self._show_banner(
                 _("The {} service is not running ({}). Run install.sh or start the service.")
                 .format(SERVICE, self.service_state), _("Start"))
+        elif getattr(self, "watchdog_paused", False):
+            self._show_banner(_("The firmware stopped responding to fan boost. The BIOS is "
+                                "controlling the fans; retrying in a few minutes."), None)
         else:
             self.banner.set_revealed(False)
 

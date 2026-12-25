@@ -48,6 +48,9 @@ DEFAULT_CONFIG = {
     "interval": 2.0,
     "hysteresis": 3,
     "gpu_temp_source": "auto",
+    # Bumped by the app's "Reset" button; the daemon resets the firmware fan
+    # control whenever this value changes.
+    "reset_request": 0,
     "fans": {
         "1": {"sensor": "cpu", "curve": PRESETS["balanced"]},
         "2": {"sensor": "gpu", "curve": PRESETS["balanced"]},
@@ -265,6 +268,9 @@ def sanitize_config(raw):
         cfg["hysteresis"] = hysteresis
     if raw.get("gpu_temp_source") in GPU_SOURCES:
         cfg["gpu_temp_source"] = raw["gpu_temp_source"]
+    reset_request = _number(raw.get("reset_request"), 0, 2 ** 53)
+    if reset_request is not None:
+        cfg["reset_request"] = int(reset_request)
     fans = raw.get("fans")
     if isinstance(fans, dict):
         for fan in FANS:

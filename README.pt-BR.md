@@ -33,6 +33,10 @@ temperatura e um app GTK 4 para editar essa curva.
 - Lê a temperatura da GPU pelo driver NVIDIA quando o sensor do firmware
   está errado. Só consulta quando a GPU já está acordada, então nunca acorda
   uma dGPU ociosa.
+- Um watchdog para uma falha do firmware: se as ventoinhas travarem numa
+  velocidade enquanto a curva pede mais, ele reseta sozinho o controle de
+  ventoinhas do firmware. Também há um botão **Resetar** para fazer isso à
+  mão.
 - Interface em inglês e português, conforme o idioma do sistema.
 
 ## Como funciona
@@ -150,6 +154,7 @@ editar à mão:
   "interval": 2.0,
   "hysteresis": 3,
   "gpu_temp_source": "auto",
+  "reset_request": 0,
   "fans": {
     "1": { "sensor": "cpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] },
     "2": { "sensor": "gpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] }
@@ -163,6 +168,7 @@ editar à mão:
 | `set_custom_profile` | Muda para o perfil `custom` e mantém enquanto o serviço roda. |
 | `interval` | Segundos entre atualizações (0,5 a 10). |
 | `hysteresis` | Quantos °C a temperatura precisa cair antes de reduzir a velocidade (0 a 15). |
+| `reset_request` | Mudar este número reseta uma vez o controle de ventoinhas do firmware. É o que o botão **Resetar** do app faz. |
 | `gpu_temp_source` | `auto`: lê a temperatura da GPU pelo driver NVIDIA enquanto a GPU está acordada e usa o sensor do firmware no resto do tempo. `firmware`: sempre usa o sensor do firmware. |
 | `fans.N.sensor` | `cpu`, `gpu` ou `max` (a maior das duas). |
 | `fans.N.curve` | Até 10 pontos `[temperatura °C, boost %]`, de 20 a 100 °C. |
@@ -185,6 +191,13 @@ sudo systemctl stop g15-fan        # devolver para a BIOS (até o próximo boot)
   caso o driver carregue mais tarde.
 - **As ventoinhas não reagem à curva**: confira se "Usar o perfil térmico
   custom" está ligado e se a linha *Perfil térmico* no app mostra `custom`.
+- **As ventoinhas travam numa velocidade**: no G15 5515, o firmware pode
+  parar de obedecer o boost, com o RPM congelado (visto em 3600/800 RPM com a
+  CPU a 82 °C). Trocar de perfil térmico e voltar resolve. O serviço faz isso
+  sozinho quando o RPM fica congelado por 20 s, bem abaixo do que o boost
+  pede. Depois de 3 resets seguidos sem efeito, ele deixa a BIOS controlar
+  por 10 minutos e o app mostra um aviso. Você também pode clicar em
+  **Resetar** no app. O log mostra linhas `watchdog:` quando isso acontece.
 - **A GPU aparece com 3 °C (também no `sensors`)**: o sensor de GPU do
   firmware fica travado em alguns modelos, entre eles o G15 5515. O app
   ignora leituras abaixo de 15 °C e lê o valor real pelo driver NVIDIA

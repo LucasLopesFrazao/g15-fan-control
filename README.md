@@ -32,6 +32,9 @@ edit that curve.
 - Reads the GPU temperature from the NVIDIA driver when the firmware sensor
   is wrong. It only asks while the GPU is already awake, so an idle dGPU is
   never woken up.
+- A watchdog for a firmware quirk: if the fans freeze at one speed while
+  the curve asks for more, it resets the firmware fan control by itself.
+  There is also a **Reset** button for doing it by hand.
 - English and Brazilian Portuguese, picked from your system language.
 
 ## How it works
@@ -132,6 +135,7 @@ hand:
   "interval": 2.0,
   "hysteresis": 3,
   "gpu_temp_source": "auto",
+  "reset_request": 0,
   "fans": {
     "1": { "sensor": "cpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] },
     "2": { "sensor": "gpu", "curve": [[35, 0], [50, 15], [65, 35], [75, 60], [85, 100]] }
@@ -145,6 +149,7 @@ hand:
 | `set_custom_profile` | Switch to the `custom` thermal profile and keep it while running. |
 | `interval` | Seconds between updates (0.5 to 10). |
 | `hysteresis` | °C the temperature must fall before the fans slow down (0 to 15). |
+| `reset_request` | Changing this number resets the firmware fan control once. It is what the app's **Reset** button does. |
 | `gpu_temp_source` | `auto`: read the GPU temperature from the NVIDIA driver while the GPU is awake, and use the firmware sensor otherwise. `firmware`: always use the firmware sensor. |
 | `fans.N.sensor` | `cpu`, `gpu` or `max` (the hotter of the two). |
 | `fans.N.curve` | Up to 10 `[temperature °C, boost %]` points, 20 to 100 °C. |
@@ -167,6 +172,13 @@ sudo systemctl stop g15-fan        # give control back to the BIOS (until next b
   case the driver loads late.
 - **Fans don't react to the curve**: make sure "Use the custom thermal
   profile" is on and the *Thermal profile* row in the app says `custom`.
+- **The fans get stuck at one speed**: on the G15 5515 the firmware can
+  stop obeying the boost, with the RPM frozen (seen at 3600/800 RPM with the
+  CPU at 82 °C). Cycling the thermal profile fixes it. The service does this
+  automatically when the RPM stays frozen for 20 s, well below what the
+  boost implies. After 3 failed resets in a row it leaves the fans to the
+  BIOS for 10 minutes, and the app shows a banner. You can also press
+  **Reset** in the app. The log shows `watchdog:` lines when this happens.
 - **The GPU shows 3 °C (also in `sensors`)**: the firmware's GPU sensor is
   stuck on some models, including the G15 5515. The app ignores readings
   under 15 °C and reads the real value from the NVIDIA driver (`nvidia-smi`),

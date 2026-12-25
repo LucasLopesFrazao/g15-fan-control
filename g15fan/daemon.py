@@ -31,6 +31,44 @@ def write_str(path, value):
 NVIDIA_INTERVAL_S = 10.0  # min seconds between nvidia-smi calls
 NVIDIA_FIND_EVERY_S = 60.0
 
+# Watchdog: the G15 5515 firmware can stop obeying fan boost (RPM frozen while
+# we ask for full speed). Cycling the thermal profile un-sticks it.
+STUCK_MIN_BOOST = 128     # only judge the fans while asking for >= 50%
+STUCK_WINDOW_S = 20.0     # RPM identical for this long = frozen
+KICK_COOLDOWN_S = 60.0    # min time between two resets
+KICK_SETTLE_S = 3.0       # time on the other profile during a reset
+KICK_FORGET_S = 300.0     # a reset that held this long counts as a success
+MAX_KICKS = 3             # consecutive resets before giving up
+KICK_GRACE_S = 30.0       # after a reset the firmware reads 0 RPM for ~12 s
+PAUSE_S = 600.0           # after giving up: BIOS control, retry after this
+
+
+class StuckDetector:
+    """Flags a fan whose RPM reading hasn't changed for STUCK_WINDOW_S while
+    we ask for a high boost and it spins well below what that boost implies
+    (pwm >= boost/255 * max). A healthy fan sitting on a plateau at high
+    speed is never flagged."""
+
+    def __init__(self):
+        self.last = {}    # fan -> rpm
+        self.since = {}   # fan -> time the rpm last changed (or tracking began)
+
+    def reset(self):
+        self.last.clear()
+        self.since.clear()
+
+    def observe(self, now, fan, boost, rpm, fan_max=None):
+        slow = not fan_max or rpm is None or rpm < 0.8 * boost / 255 * fan_max
+        if boost < STUCK_MIN_BOOST or rpm is None or not slow:
+            self.since.pop(fan, None)
+            self.last.pop(fan, None)
+            return False
+        if fan not in self.since or self.last.get(fan) != rpm:
+            self.last[fan] = rpm
+            self.since[fan] = now
+            return False
+        return now - self.since[fan] >= STUCK_WINDOW_S
+
 
 class NvidiaTemp:
     """GPU temperature from the NVIDIA driver, for firmwares whose GPU sensor
@@ -98,6 +136,14 @@ class Daemon:
         self.profile_error = None
         self.status_error = None
         self.nvidia = NvidiaTemp()
+        self.stuck = StuckDetector()
+        self.kicks = 0
+        self.last_kick = float("-inf")
+        self.paused_until = None
+        self.reset_request = None      # last seen config["reset_request"]
+        self.grace_until = float("-inf")
+        self.clock = time.monotonic   # overridable in tests
+        self.sleep = time.sleep
         self.running = True
 
     # -- discovery ---------------------------------------------------------
@@ -315,17 +361,93 @@ class Daemon:
 
     def tick(self):
         self.check_hwmon()
-        if self.reload_config_if_changed():
+        now = self.clock()
+        changed = self.reload_config_if_changed()
+        if self.paused_until is not None:
+            if now < self.paused_until and not changed:
+                temps, gpu_source = self.read_temps()   # BIOS is in charge
+                self.write_status(temps, gpu_source, {})
+                return
+            log("watchdog: resuming fan control")
+            self.paused_until = None
+            self.kicks = 0
+            self.stuck.reset()
+            changed = True
+        if changed:
             self.apply_config()
+            self.check_manual_reset()
         elif self.cfg["enabled"] and self.cfg["set_custom_profile"]:
             self.ensure_custom_profile()
         temps, gpu_source = self.read_temps()
         targets = {}
         if self.cfg["enabled"]:
+            stuck = []
             for fan in self.fan_ids:
                 targets[fan] = self.compute_pct(fan, temps)
-                self.write_boost(fan, c.pct_to_boost(targets[fan]))
+                boost = c.pct_to_boost(targets[fan])
+                self.write_boost(fan, boost)
+                info = c.read_fan(self.hwmon, fan)
+                rpm = info["rpm"]
+                if now < self.grace_until:
+                    self.stuck.reset()
+                elif self.stuck.observe(now, fan, boost, rpm, info["max"]):
+                    stuck.append((fan, rpm, boost))
+            if stuck:
+                self.handle_stuck(now, stuck)
+            elif self.kicks and now - self.last_kick >= KICK_FORGET_S:
+                self.kicks = 0
         self.write_status(temps, gpu_source, targets)
+
+    # -- watchdog ---------------------------------------------------------------
+
+    def handle_stuck(self, now, stuck):
+        if now - self.last_kick < KICK_COOLDOWN_S:
+            return
+        desc = ", ".join(f"fan{f} at {rpm} RPM with boost {b}" for f, rpm, b in stuck)
+        if self.kicks >= MAX_KICKS:
+            log(f"watchdog: fans still frozen after {MAX_KICKS} resets ({desc}); "
+                f"handing control back to the BIOS for {PAUSE_S / 60:.0f} minutes")
+            self.release()
+            self.paused_until = now + PAUSE_S
+            self.stuck.reset()
+            return
+        self.kicks += 1
+        self.last_kick = now
+        log(f"watchdog: RPM frozen for {STUCK_WINDOW_S:.0f} s ({desc}); "
+            f"resetting the firmware fan control (attempt {self.kicks}/{MAX_KICKS})")
+        self.kick()
+        self.stuck.reset()
+
+    def check_manual_reset(self):
+        """The app's "Reset" button bumps reset_request in the config."""
+        req = self.cfg["reset_request"]
+        if self.reset_request is not None and req != self.reset_request:
+            log("manual reset requested: resetting the firmware fan control")
+            self.kick()
+            self.stuck.reset()
+        self.reset_request = req
+
+    def kick(self):
+        """Un-stick the firmware: boost 0, switch to another thermal profile for
+        a moment, then come back (what stopping/starting the service does)."""
+        cur = self.current_profile()
+        for fan in self.fan_ids:
+            self.write_boost(fan, 0, force=True)
+        alt = None
+        if cur is not None:
+            try:
+                choices = c.read_str(self._profile_path("choices")).split()
+            except (OSError, TypeError):
+                choices = []
+            options = [self.original_profile, "performance", "balanced"] + choices
+            alt = next((p for p in options if p and p != cur and p in choices), None)
+        if alt and self.set_profile(alt):
+            self.sleep(KICK_SETTLE_S)
+            self.set_profile(cur)
+        else:
+            self.sleep(KICK_SETTLE_S)
+        self.last_write_time.clear()   # rewrite the boost on the next tick
+        self.grace_until = self.clock() + KICK_GRACE_S
 
     def read_temps(self):
         """CPU/GPU temperatures plus where the GPU one came from."""
@@ -345,6 +467,7 @@ class Daemon:
             "temps": temps,
             "gpu_source": gpu_source,
             "targets": {k: round(v, 1) for k, v in targets.items()},
+            "watchdog": {"resets": self.kicks, "paused": self.paused_until is not None},
         }
         path = c.STATUS_PATH
         tmp = f"{path}.tmp"
@@ -387,6 +510,7 @@ class Daemon:
         try:
             self.load_original_profile()
             self.reload_config_if_changed()
+            self.reset_request = self.cfg["reset_request"]  # not a request
             # Also covers enabled=false at startup: clears any stale boost
             # left behind by a previous instance that was killed.
             self.apply_config()

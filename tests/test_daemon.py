@@ -462,6 +462,129 @@ class TestGpuTemperature(Base):
         self.assertEqual(self.smi_calls(), 0)
 
 
+class TestWatchdog(Base):
+    """The G15 5515 firmware sometimes ignores fan boost with the RPM frozen."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_cfg({"fans": {"1": {"curve": [[20, 100], [100, 100]]},
+                                 "2": {"curve": [[20, 100], [100, 100]]}}})
+        self.now = 0.0
+        self.profile_during_sleep = []
+        self.dm = self.start()
+        self.dm.clock = lambda: self.now
+        self.dm.sleep = lambda s: self.profile_during_sleep.append(self.profile())
+
+    def run_for(self, seconds, jitter=False):
+        end = self.now + seconds
+        while self.now < end:
+            if jitter:   # a healthy fan: the reading always moves a little
+                self.wr("fan1_input", 5000 + int(self.now) % 3 * 100)
+                self.wr("fan2_input", 4700 + int(self.now) % 3 * 100)
+            self.dm.tick()
+            self.now += 2
+
+    def test_detector(self):
+        d = self.d.StuckDetector()
+        self.assertFalse(any(d.observe(t, "1", 255, 3600) for t in range(0, 20, 2)))
+        self.assertTrue(d.observe(20, "1", 255, 3600))
+        self.assertFalse(d.observe(22, "1", 255, 3700))          # moved again
+        self.assertFalse(d.observe(60, "1", 50, 3700))           # low boost: not judged
+        self.assertFalse(d.observe(62, "1", 255, 3700))
+        # A fan on a plateau near max speed is healthy, however constant.
+        self.assertFalse(any(d.observe(t, "2", 255, 4800, 5000) for t in range(0, 200, 2)))
+        # Frozen far below what boost 255 implies (the real G15 failure).
+        self.assertFalse(d.observe(0, "3", 255, 800, 4700))
+        self.assertTrue(d.observe(20, "3", 255, 800, 4700))
+
+    def test_healthy_plateau_at_full_speed(self):
+        self.wr("fan1_input", 5100)
+        self.wr("fan2_input", 4700)
+        self.run_for(300)
+        self.assertEqual(self.dm.kicks, 0)
+
+    def test_healthy_fans_are_left_alone(self):
+        self.run_for(120, jitter=True)
+        self.assertEqual(self.dm.kicks, 0)
+        self.assertEqual(self.profile_during_sleep, [])
+
+    def test_frozen_rpm_triggers_a_profile_cycle(self):
+        self.run_for(24)                      # fake RPM never changes
+        self.assertEqual(self.dm.kicks, 1)
+        self.assertEqual(self.profile_during_sleep, ["balanced"])   # left custom...
+        self.assertEqual(self.profile(), "custom")                  # ...and came back
+        self.assertEqual(self.boost(1), "255")
+        self.assertTrue(any("watchdog: RPM frozen" in m for m in self.logs))
+
+    def test_zero_rpm_right_after_a_reset_is_tolerated(self):
+        self.run_for(24)
+        self.assertEqual(self.dm.kicks, 1)
+        self.wr("fan1_input", 0); self.wr("fan2_input", 0)   # firmware re-initialising
+        self.run_for(28)
+        self.assertEqual(self.dm.kicks, 1)
+
+    def test_reset_that_works_is_forgotten(self):
+        self.run_for(24)
+        self.assertEqual(self.dm.kicks, 1)
+        self.run_for(400, jitter=True)
+        self.assertEqual(self.dm.kicks, 0)
+
+    def test_gives_up_then_retries(self):
+        self.run_for(24 + 3 * 60)             # 1st reset, then one per cooldown
+        self.assertEqual(self.dm.kicks, 3)
+        self.run_for(60)
+        self.assertIsNotNone(self.dm.paused_until)
+        self.assertEqual(self.boost(1), "0")
+        self.assertEqual(self.profile(), "balanced")              # BIOS in charge
+        with open(self.status_path) as f:
+            self.assertTrue(json.load(f)["watchdog"]["paused"])
+        self.wr("fan1_boost", 0)
+        self.run_for(300)                     # paused: hands off
+        self.assertEqual(self.boost(1), "0")
+        self.run_for(400)                     # pause over: control resumes
+        self.assertEqual(self.profile(), "custom")
+        self.assertEqual(self.boost(1), "255")
+
+    def test_config_change_ends_the_pause(self):
+        self.run_for(24 + 3 * 60 + 60)
+        self.assertIsNotNone(self.dm.paused_until)
+        self.write_cfg({"fans": {"1": {"curve": [[20, 60], [100, 60]]}}})
+        self.dm.tick()
+        self.assertIsNone(self.dm.paused_until)
+        self.assertEqual(self.profile(), "custom")
+
+
+class TestManualReset(Base):
+    def setUp(self):
+        super().setUp()
+        self.slept = []
+        self.dm = self.start()
+        self.dm.reset_request = self.dm.cfg["reset_request"]   # as run() does
+        self.dm.sleep = lambda s: self.slept.append(self.profile())
+
+    def test_button_triggers_one_reset(self):
+        self.dm.tick()
+        self.write_cfg({"reset_request": 1798232000})
+        self.dm.tick()
+        self.assertEqual(self.slept, ["balanced"])
+        self.assertEqual(self.profile(), "custom")
+        self.dm.tick(); self.dm.tick()
+        self.assertEqual(len(self.slept), 1)             # only once per press
+
+    def test_other_config_changes_do_not_reset(self):
+        self.write_cfg({"hysteresis": 5})
+        self.dm.tick()
+        self.assertEqual(self.slept, [])
+
+    def test_existing_value_at_startup_is_not_a_request(self):
+        self.write_cfg({"reset_request": 123})
+        dm = self.start()
+        dm.reset_request = dm.cfg["reset_request"]
+        dm.sleep = lambda s: self.slept.append(1)
+        dm.tick()
+        self.assertEqual(self.slept, [])
+
+
 class TestProcess(Base):
     def test_sigterm_hands_back_to_bios(self):
         env = dict(os.environ, PYTHONPATH=ROOT)

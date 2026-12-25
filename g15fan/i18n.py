@@ -58,6 +58,18 @@ PT_BR = {
     "Start": "Iniciar",
     "boost {}%": "boost {}%",
     "now {}°C · curve {}%": "agora {}°C · curva {}%",
+    "The firmware stopped responding to fan boost. The BIOS is "
+    "controlling the fans; retrying in a few minutes.":
+        "O firmware parou de responder ao boost. A BIOS está controlando as "
+        "ventoinhas; nova tentativa em alguns minutos.",
+    "Reset the firmware fan control": "Resetar o controle de ventoinhas do firmware",
+    "Use it if the fans get stuck at one speed. The fans briefly "
+    "switch to another thermal profile and back.":
+        "Use se as ventoinhas travarem numa velocidade. Elas passam rapidamente "
+        "por outro perfil térmico e voltam.",
+    "Reset": "Resetar",
+    "Reset requested; the fans settle in a few seconds":
+        "Reset solicitado; as ventoinhas se ajustam em alguns segundos",
     "Read the GPU temperature from the NVIDIA driver":
         "Ler a temperatura da GPU pelo driver NVIDIA",
     "The firmware's GPU sensor can be wrong (e.g. stuck at 3 °C). "
